@@ -6,7 +6,7 @@ import Link from "next/link";
 
 function ErrorContent() {
   const params = useSearchParams();
-  const orderId = params.get("order_id") ?? "";
+  const orderId = params.get("order_id") ?? params.get("orderId") ?? "";
   const statusCode = params.get("status_code") ?? "";
 
   return (

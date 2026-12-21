@@ -13,7 +13,7 @@ type ServerStatus = "CHECKING" | "SUCCESS" | "PENDING" | "FAILED" | "EXPIRED" | 
  */
 function FinishContent() {
   const params = useSearchParams();
-  const orderId = params.get("order_id") ?? "";
+  const orderId = params.get("order_id") ?? params.get("orderId") ?? "";
   const [status, setStatus] = useState<ServerStatus>(orderId ? "CHECKING" : "UNKNOWN");
   const [nominal, setNominal] = useState<number | null>(null);
 

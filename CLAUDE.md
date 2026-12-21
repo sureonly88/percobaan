@@ -6,6 +6,7 @@ Komunikasi dengan pemilik proyek memakai Bahasa Indonesia.
 ## Stack & perintah
 - Next.js 14 App Router, React 18, next-auth 4 (JWT), MySQL/MariaDB via `mysql2` (`src/lib/db.ts`), Tailwind, ikon Material Symbols.
 - Node minimum **22.23.4** (patch Node2Shell / CVE-2026-111497). Dockerfile memakai `node:22.23.4-alpine`; `nixpacks.toml` tidak mengunci versi patch.
+- `npm run reset-password [-- username]` (reset password user lewat terminal, input tersembunyi, tercatat di audit `PASSWORD_RESET_CLI`).
 - `npm run dev` (port 3000), `npm run migrate` (menjalankan `database/migrations/*.sql`, dicatat di `schema_migrations`), `npm run check:rbac`.
 - Typecheck: `./node_modules/.bin/tsc --noEmit -p .`
 - **Jangan menjalankan `next dev` kedua** di folder yang sama saat server pengguna aktif di :3000 — `.next` rusak dan sesi login error. Uji lewat :3000.
@@ -30,6 +31,11 @@ Komunikasi dengan pemilik proyek memakai Bahasa Indonesia.
 - Data transaksi tidak dihapus: DELETE di `/api/pelanggan` mengembalikan 410 — pakai alur pembatalan.
 - `gl_journal_entries` append-only (trigger DB); koreksi dengan entri REVERSAL (`reverses_entry_id`). Audit log berantai hash (`src/lib/audit-log.ts`) — catat aksi sensitif dengan `auditLog`.
 - Update saldo manual (`POST /api/saldo`) khusus admin, relatif (credit/debit), ledger tipe `MANUAL_ADJUST`.
+
+## Top-up saldo (payment gateway)
+- Gateway top-up baru dipilih env `TOPUP_GATEWAY` = `midtrans` (default) | `finpay` (`src/lib/topup-gateway.ts`). Top-up lama selalu diselesaikan lewat gateway di kolom `topup_requests.gateway`. Payment link tetap Midtrans.
+- Penyelesaian satu tempat: `src/lib/topup-settlement.ts` (`applyTopupGatewayResult`, `syncTopupFromGateway`) — kredit saldo hanya dari jawaban cek status gateway, idempoten, nominal wajib sama.
+- Finpay Hosted Payment (`src/lib/finpay.ts`): initiate `POST /pg/payment/card/initiate`, cek status `GET /pg/payment/card/check/{orderId}` (devo/live.finnet.co.id, Basic MerchantId:MerchantKey, sukses = `2000000`). order.id maks. 30 karakter (`TOPUP-yyMMddHHmmss-XXXXXX`). Callback `POST /api/finpay/notification`: signature HMAC-SHA512 hanya penyaring, status dari cek status; 5xx agar Finpay mengirim ulang. Redirect kembali ke `/topup/finish?orderId=`.
 
 ## Hak akses & navigasi
 - RBAC terpusat di `src/lib/rbac.ts` (`ROLE_PAGES`, `API_PERMISSIONS`, `canAccessPage`, `canAccessApi`, `denyIfUnauthorized`); `src/middleware.ts` memakai `canAccessPage` (harus di `src/`, bukan root — di root Next tidak memuatnya). Middleware berjalan di runtime edge: jangan impor modul Node (mysql2, @opentelemetry/*); externals OTel di `next.config.js` hanya untuk `nextRuntime === "nodejs"`.

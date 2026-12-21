@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "migrate": "node scripts/migrate.js",
+    "reset-password": "node scripts/reset-password.js",
     "check:rbac": "node scripts/check-rbac.js"
   },
   "dependencies": {

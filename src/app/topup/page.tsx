@@ -45,6 +45,7 @@ export default function TopupPage() {
 
   // History
   const [history, setHistory] = useState<TopupRecord[]>([]);
+  const [gatewayName, setGatewayName] = useState("payment gateway");
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -56,6 +57,7 @@ export default function TopupPage() {
         const data = await res.json();
         const topups: TopupRecord[] = data.topups || [];
         setHistory(topups);
+        if (data.activeGatewayLabel) setGatewayName(data.activeGatewayLabel);
         setTotalPages(data.pagination?.totalPages || 1);
         setPage(p);
 
@@ -107,7 +109,7 @@ export default function TopupPage() {
         return;
       }
 
-      // Open Midtrans Snap in new tab
+      // Buka halaman bayar gateway (Midtrans Snap / Finpay Hosted Payment) di tab baru
       if (data.snapUrl) {
         window.open(data.snapUrl, "_blank", "noopener");
       }
@@ -303,7 +305,7 @@ export default function TopupPage() {
               </button>
 
               <p className="text-[10px] text-slate-400 text-center leading-relaxed">
-                Pembayaran diproses melalui Midtrans. Mendukung VA Bank, QRIS, e-Wallet, dan metode lainnya.
+                Pembayaran diproses melalui {gatewayName}. Mendukung VA Bank, QRIS, e-Wallet, dan metode lainnya.
               </p>
             </div>
           </div>

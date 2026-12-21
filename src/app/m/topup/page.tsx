@@ -60,6 +60,7 @@ export default function MobileTopupPage() {
   const [active, setActive] = useState<ActiveTopup | null>(null);
 
   const [rows, setRows] = useState<TopupRow[]>([]);
+  const [gatewayName, setGatewayName] = useState("payment gateway");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -79,6 +80,7 @@ export default function MobileTopupPage() {
         return;
       }
       const items: TopupRow[] = data.topups || [];
+      if (data.activeGatewayLabel) setGatewayName(data.activeGatewayLabel);
       setRows((prev) => (nextPage === 1 ? items : [...prev, ...items]));
       setPage(nextPage);
       setTotalPages(Number(data.pagination?.totalPages || 1));
@@ -161,7 +163,7 @@ export default function MobileTopupPage() {
 
   return (
     <div>
-      <MobileHeader title="Top-up saldo" subtitle="Isi saldo loket lewat Midtrans" backHref="/m/akun" />
+      <MobileHeader title="Top-up saldo" subtitle={`Isi saldo loket lewat ${gatewayName}`} backHref="/m/akun" />
       <div className="p-4 space-y-4">
         {active && <ActiveCard active={active} onDismiss={() => setActive(null)} />}
 
@@ -210,7 +212,7 @@ export default function MobileTopupPage() {
           >
             {submitting ? "Membuat pembayaran…" : "Lanjut ke pembayaran"}
           </button>
-          <p className="mt-2 text-xs text-slate-500">Saldo masuk otomatis setelah pembayaran dikonfirmasi Midtrans.</p>
+          <p className="mt-2 text-xs text-slate-500">Saldo masuk otomatis setelah pembayaran dikonfirmasi {gatewayName}.</p>
         </section>
 
         <section>

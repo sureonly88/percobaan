@@ -5,6 +5,7 @@ import { getAuthToken, unauthorized } from "@/lib/api-auth";
 import { denyIfUnauthorized } from "@/lib/rbac";
 import { getMidtransClientKey } from "@/lib/midtrans";
 import { syncTopupFromGateway } from "@/lib/topup-settlement";
+import { gatewayLabel, getActiveTopupGateway, normalizeGateway } from "@/lib/topup-gateway";
 
 /**
  * GET /api/topup
@@ -39,7 +40,7 @@ export async function GET(request: NextRequest) {
       const selectOne = () =>
         pool.query<RowDataPacket[]>(
           `SELECT id, request_code, loket_code, username, nominal, fee, total_bayar,
-                  status, payment_method, gateway_order_id, snap_token, snap_url,
+                  status, payment_method, gateway, gateway_order_id, snap_token, snap_url,
                   expires_at, paid_at, created_at
            FROM topup_requests
            WHERE ${conditions.join(" AND ")}
@@ -52,7 +53,7 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({ error: "Top-up tidak ditemukan" }, { status: 404 });
       }
 
-      // Masih PENDING → tanyakan langsung ke Midtrans (cadangan bila webhook tidak sampai).
+      // Masih PENDING → tanyakan langsung ke gateway-nya (Midtrans/Finpay) (cadangan bila webhook tidak sampai).
       // Dibatasi 1x per 15 detik per order; ?sync=1 memaksa (tombol "Cek pembayaran").
       if (rows[0].status === "PENDING" && rows[0].gateway_order_id) {
         const outcome = await syncTopupFromGateway(String(rows[0].gateway_order_id), { force: params.get("sync") === "1" });
@@ -70,6 +71,8 @@ export async function GET(request: NextRequest) {
         totalBayar: Number(r.total_bayar),
         status: r.status,
         paymentMethod: r.payment_method,
+        gateway: normalizeGateway(r.gateway),
+        gatewayLabel: gatewayLabel(normalizeGateway(r.gateway)),
         snapToken: r.snap_token,
         snapUrl: r.snap_url,
         expiresAt: r.expires_at,
@@ -100,7 +103,7 @@ export async function GET(request: NextRequest) {
 
     const where = conditions.join(" AND ");
 
-    // Halaman pertama: selaraskan maks. 3 top-up PENDING terbaru (7 hari) dengan Midtrans
+    // Halaman pertama: selaraskan maks. 3 top-up PENDING terbaru (7 hari) dengan gateway-nya
     if (page === 1) {
       const [pending] = await pool.query<RowDataPacket[]>(
         `SELECT gateway_order_id FROM topup_requests
@@ -120,7 +123,7 @@ export async function GET(request: NextRequest) {
 
     const [rows] = await pool.query<RowDataPacket[]>(
       `SELECT id, request_code, loket_code, username, nominal, fee, total_bayar,
-              status, payment_method, gateway_order_id, snap_url, expires_at, paid_at, created_at
+              status, payment_method, gateway, gateway_order_id, snap_url, expires_at, paid_at, created_at
        FROM topup_requests
        WHERE ${where}
        ORDER BY created_at DESC
@@ -139,11 +142,15 @@ export async function GET(request: NextRequest) {
         totalBayar: Number(r.total_bayar),
         status: r.status,
         paymentMethod: r.payment_method,
+        gateway: normalizeGateway(r.gateway),
+        gatewayLabel: gatewayLabel(normalizeGateway(r.gateway)),
         snapUrl: r.snap_url,
         expiresAt: r.expires_at,
         paidAt: r.paid_at,
         createdAt: r.created_at,
       })),
+      activeGateway: getActiveTopupGateway(),
+      activeGatewayLabel: gatewayLabel(getActiveTopupGateway()),
       pagination: {
         page,
         pageSize,

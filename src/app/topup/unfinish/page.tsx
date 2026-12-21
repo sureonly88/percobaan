@@ -6,7 +6,7 @@ import Link from "next/link";
 
 function UnfinishContent() {
   const params = useSearchParams();
-  const orderId = params.get("order_id") ?? "";
+  const orderId = params.get("order_id") ?? params.get("orderId") ?? "";
 
   return (
     <div className="min-h-[70vh] flex items-center justify-center p-6">

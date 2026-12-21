@@ -1,8 +1,11 @@
 /**
- * Penyelesaian top-up saldo (Midtrans) — satu tempat untuk dua pemicu:
- *   1. Webhook Midtrans (/api/topup/webhook) setelah signature terverifikasi.
- *   2. Cek status ke API Midtrans (getTransactionStatus, memakai server key) saat agen
- *      membuka status top-up — cadangan bila webhook tidak sampai.
+ * Penyelesaian top-up saldo (Midtrans atau Finpay) — satu tempat untuk dua pemicu:
+ *   1. Notifikasi gateway (Midtrans /api/midtrans/notification, Finpay /api/finpay/notification)
+ *      — keduanya memakai jawaban cek status gateway sebagai sumber kebenaran.
+ *   2. Cek status ke API gateway saat agen membuka status top-up — cadangan bila notifikasi
+ *      tidak sampai.
+ * Gateway mengikuti kolom topup_requests.gateway (bukan env aktif), sehingga top-up lama tetap
+ * selesai walau TOPUP_GATEWAY diganti.
  *
  * Aman dipanggil berulang / bersamaan: baris top-up dikunci (FOR UPDATE) dan saldo hanya
  * dikredit sekali (status SUCCESS/FAILED tidak diproses ulang).
@@ -12,7 +15,9 @@ import pool from "@/lib/db";
 import { createNotificationSafe } from "@/lib/notifications";
 import { creditLoketBalance } from "@/lib/saldo-mutations";
 import { getTransactionStatus, mapMidtransStatus } from "@/lib/midtrans";
+import { FINPAY_REVERSAL_STATUSES, getFinpayStatus, mapFinpayStatus } from "@/lib/finpay";
 import { auditLog } from "@/lib/audit-log";
+import { gatewayLabel, normalizeGateway, type TopupGateway } from "@/lib/topup-gateway";
 
 /** Status yang membalik pembayaran yang sudah lunas (mis. settlement → deny untuk Permata VA). */
 export const GATEWAY_REVERSAL_STATUSES = new Set(["deny", "refund", "partial_refund", "chargeback", "partial_chargeback"]);
@@ -22,7 +27,8 @@ export const GATEWAY_REVERSAL_STATUSES = new Set(["deny", "refund", "partial_ref
  * chargeback). Saldo TIDAK dipotong otomatis — admin & supervisor diberi peringatan untuk
  * ditinjau. Dicatat sekali per order + status (audit log) agar tidak berulang.
  */
-export async function notifyGatewayReversal(opts: { kind: "topup" | "payment-link"; orderId: string; transactionStatus: string; amount: number; loketCode?: string }) {
+export async function notifyGatewayReversal(opts: { kind: "topup" | "payment-link"; orderId: string; transactionStatus: string; amount: number; loketCode?: string; gateway?: TopupGateway }) {
+  const label = gatewayLabel(opts.gateway || "midtrans");
   const marker = `${opts.orderId}:${opts.transactionStatus}`;
   const [existing] = await pool.query<RowDataPacket[]>(
     "SELECT id FROM audit_logs WHERE action = 'GATEWAY_REVERSAL_ALERT' AND entity_id = ? LIMIT 1",
@@ -31,7 +37,7 @@ export async function notifyGatewayReversal(opts: { kind: "topup" | "payment-lin
   if (existing[0]) return;
   await auditLog({
     actorType: "system",
-    actorUsername: "midtrans",
+    actorUsername: opts.gateway || "midtrans",
     action: "GATEWAY_REVERSAL_ALERT",
     entityType: opts.kind === "topup" ? "topup_request" : "payment_invoice",
     entityId: marker,
@@ -44,18 +50,22 @@ export async function notifyGatewayReversal(opts: { kind: "topup" | "payment-lin
       recipientRole: role,
       category: "saldo",
       severity: "error",
-      title: "Pembayaran Midtrans dibalik",
-      message: `${what}${opts.orderId} (Rp ${Math.round(opts.amount).toLocaleString("id-ID")}) yang sudah lunas berubah menjadi "${opts.transactionStatus}" di Midtrans. Saldo/invoice tidak diubah otomatis — mohon ditinjau.`,
+      title: `Pembayaran ${label} dibalik`,
+      message: `${what}${opts.orderId} (Rp ${Math.round(opts.amount).toLocaleString("id-ID")}) yang sudah lunas berubah menjadi "${opts.transactionStatus}" di ${label}. Saldo/invoice tidak diubah otomatis — mohon ditinjau.`,
       link: opts.kind === "topup" ? "/topup" : "/payment-links",
     });
   }
 }
 
 export interface GatewayResult {
+  /** Default "midtrans". */
+  gateway?: TopupGateway;
   orderId: string;
   transactionStatus: string;
   fraudStatus?: string;
   grossAmount: string | number;
+  /** Nominal yang benar-benar dibayar, bila gateway melaporkannya terpisah (Finpay). */
+  paidAmount?: number | null;
   paymentType?: string;
   transactionId?: string;
   payload: unknown;
@@ -69,15 +79,18 @@ export type SettleOutcome =
   | { kind: "updated"; status: string; credited: boolean };
 
 export async function applyTopupGatewayResult(r: GatewayResult): Promise<SettleOutcome> {
-  const newStatus = mapMidtransStatus(r.transactionStatus, r.fraudStatus);
+  const gateway = r.gateway || "midtrans";
+  const label = gatewayLabel(gateway);
+  const newStatus = gateway === "finpay" ? mapFinpayStatus(r.transactionStatus) : mapMidtransStatus(r.transactionStatus, r.fraudStatus);
+  const isReversal = gateway === "finpay" ? FINPAY_REVERSAL_STATUSES.has(r.transactionStatus) : GATEWAY_REVERSAL_STATUSES.has(r.transactionStatus);
   let credited: { username: string; loketCode: string; nominal: number } | null = null;
 
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
     const [rows] = await connection.query<RowDataPacket[]>(
-      "SELECT id, loket_code, username, nominal, status FROM topup_requests WHERE gateway_order_id = ? LIMIT 1 FOR UPDATE",
-      [r.orderId]
+      "SELECT id, loket_code, username, nominal, status FROM topup_requests WHERE gateway_order_id = ? AND gateway = ? LIMIT 1 FOR UPDATE",
+      [r.orderId, gateway]
     );
     if (rows.length === 0) {
       await connection.rollback();
@@ -85,14 +98,16 @@ export async function applyTopupGatewayResult(r: GatewayResult): Promise<SettleO
     }
     const topup = rows[0];
     const nominal = Number(topup.nominal || 0);
-    if (newStatus === "SUCCESS" && Math.round(Number(r.grossAmount || 0)) !== nominal) {
+    const paidShort = r.paidAmount != null && Math.round(Number(r.paidAmount)) < nominal;
+    if (newStatus === "SUCCESS" && (Math.round(Number(r.grossAmount || 0)) !== nominal || paidShort)) {
       await connection.rollback();
       return { kind: "amount_mismatch" };
     }
     if (topup.status === "SUCCESS" || topup.status === "FAILED") {
       await connection.rollback();
-      if (topup.status === "SUCCESS" && GATEWAY_REVERSAL_STATUSES.has(r.transactionStatus)) {
+      if (topup.status === "SUCCESS" && isReversal) {
         await notifyGatewayReversal({
+          gateway,
           kind: "topup",
           orderId: r.orderId,
           transactionStatus: r.transactionStatus,
@@ -125,7 +140,7 @@ export async function applyTopupGatewayResult(r: GatewayResult): Promise<SettleO
           type: "TOPUP",
           referenceType: "TOPUP_ORDER",
           referenceId: r.orderId,
-          note: r.source === "webhook" ? "Top-up otomatis Midtrans" : "Top-up Midtrans (cek status)",
+          note: r.source === "webhook" ? `Top-up otomatis ${label}` : `Top-up ${label} (cek status)`,
         },
       });
       if (!credit.ok) throw new Error("Gagal kredit saldo loket topup");
@@ -144,7 +159,7 @@ export async function applyTopupGatewayResult(r: GatewayResult): Promise<SettleO
           topup.username,
           topup.loket_code,
           nominal,
-          `Top-up otomatis via Midtrans (${r.paymentType || "online"}) - Order: ${r.orderId}`,
+          `Top-up otomatis via ${label} (${r.paymentType || "online"}) - Order: ${r.orderId}`,
           nominal,
           r.source === "webhook" ? "Diverifikasi otomatis oleh payment gateway" : "Diverifikasi lewat cek status ke payment gateway",
         ]
@@ -179,18 +194,48 @@ export async function applyTopupGatewayResult(r: GatewayResult): Promise<SettleO
   return { kind: "updated", status: newStatus, credited: !!credited };
 }
 
-// Batasi panggilan ke API Midtrans per order (halaman status melakukan polling)
+// Batasi panggilan ke API gateway per order (halaman status melakukan polling)
 const lastSync = new Map<string, number>();
 const SYNC_INTERVAL_MS = 15_000;
 
 /**
- * Tanyakan status order ke Midtrans lalu terapkan. Dipanggil saat status top-up dibuka
- * dan masih PENDING. Gagal menghubungi Midtrans → diam (status DB tetap), dicoba lagi nanti.
+ * Tanyakan status order ke gateway-nya (sesuai kolom gateway) lalu terapkan. Dipanggil saat
+ * status top-up dibuka dan masih PENDING, dan oleh callback Finpay. Gagal menghubungi gateway →
+ * diam (status DB tetap), dicoba lagi nanti; opts.throwOnError untuk pemanggil yang perlu tahu.
  */
-export async function syncTopupFromGateway(orderId: string, opts: { force?: boolean } = {}): Promise<SettleOutcome | null> {
+export async function syncTopupFromGateway(
+  orderId: string,
+  opts: { force?: boolean; source?: GatewayResult["source"]; throwOnError?: boolean } = {}
+): Promise<SettleOutcome | null> {
   const now = Date.now();
   if (!opts.force && now - (lastSync.get(orderId) || 0) < SYNC_INTERVAL_MS) return null;
   lastSync.set(orderId, now);
+  const [gwRows] = await pool.query<RowDataPacket[]>("SELECT gateway FROM topup_requests WHERE gateway_order_id = ? LIMIT 1", [orderId]);
+  if (!gwRows[0]) return { kind: "not_found" };
+  const gateway = normalizeGateway(gwRows[0].gateway);
+  if (gateway === "finpay") {
+    try {
+      const st = await getFinpayStatus(orderId);
+      // Belum dikenal Finpay / belum ada status pembayaran → tidak ada yang berubah.
+      if (!st || !st.paymentStatus) return null;
+      if (st.orderId && st.orderId !== orderId) throw new Error(`order.id Finpay (${st.orderId}) tidak cocok`);
+      return await applyTopupGatewayResult({
+        gateway,
+        orderId,
+        transactionStatus: st.paymentStatus,
+        grossAmount: st.orderAmount ?? st.paidAmount ?? 0,
+        paidAmount: st.paidAmount,
+        paymentType: st.channel ? `finpay-${st.channel}` : "finpay",
+        transactionId: st.reference || undefined,
+        payload: st.raw,
+        source: opts.source || "status-check",
+      });
+    } catch (e) {
+      console.warn(`[topup/finpay-status] ${orderId}:`, e instanceof Error ? e.message.slice(0, 200) : e);
+      if (opts.throwOnError) throw e;
+      return null;
+    }
+  }
   try {
     const st = await getTransactionStatus(orderId);
     // Midtrans menjawab HTTP 200 + status_code "404" untuk order yang belum pernah dibayar
